@@ -10,6 +10,8 @@ from PIL import Image
 import sys
 import datetime
 
+from core.translator import DEFAULT_CONTEXT, MAX_CONTEXT, SubtitleTranslator, context_size
+
 # ==========================================
 # 🌟 原生拖拽支持库检测
 # ==========================================
@@ -77,7 +79,8 @@ DEFAULT_CONFIG = {
     "whisper_model": "small (均衡)",
     "whisper_prompt": "",
     "custom_prompt": "你是一个严谨且精通多国文化的字幕组翻译专家。请将以下文本翻译为目标语言，必须要求信达雅、符合语境。请只输出最终的翻译结果，绝对不要输出拼音、解释或任何多余的标点。",
-    "enable_context": False
+    "context_window": DEFAULT_CONTEXT,
+    "correct_source": False
 }
 
 
@@ -86,12 +89,13 @@ def load_config():
         try:
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                 config = json.load(f)
-                for k, v in DEFAULT_CONFIG.items():
-                    if k not in config: config[k] = v
-                return config
+                # 兼容只有开关的配置，原来开启时固定参考前后各三段。
+                legacy = DEFAULT_CONTEXT if config.get("enable_context", True) else 0
+                config["context_window"] = context_size(config.get("context_window", legacy))
+                return {**DEFAULT_CONFIG, **config}
         except Exception:
-            return DEFAULT_CONFIG
-    return DEFAULT_CONFIG
+            pass
+    return DEFAULT_CONFIG.copy()
 
 
 def save_config(config):
@@ -120,6 +124,7 @@ class SettingsWindow(ctk.CTkToplevel):
         super().__init__(master)
         self.title("⚙️ 高级设置中心")
         self.geometry("580x640")
+        self.minsize(560, 610)
         self.configure(fg_color=BG_COLOR)
         self.config = config
         self.update_callback = update_callback
@@ -127,8 +132,11 @@ class SettingsWindow(ctk.CTkToplevel):
         self.transient(master)
         self.grab_set()
 
+        ctk.CTkButton(self, text="保存设置", font=ctk.CTkFont(size=14, weight="bold"), height=40,
+                      fg_color=ACCENT_COLOR, hover_color=ACCENT_HOVER, command=self.save).pack(
+            side="bottom", pady=(0, 16))
         main_frame = ctk.CTkFrame(self, fg_color=CARD_COLOR, corner_radius=12)
-        main_frame.pack(fill="both", expand=True, padx=20, pady=20)
+        main_frame.pack(fill="both", expand=True, padx=20, pady=(20, 12))
 
         ctk.CTkLabel(main_frame, text="系统与 AI 模型全局配置", font=ctk.CTkFont(size=18, weight="bold"),
                      text_color=TEXT_MAIN).pack(pady=(15, 15))
@@ -144,7 +152,7 @@ class SettingsWindow(ctk.CTkToplevel):
                       command=self.browse_llm).pack(side="right")
 
         # 🌟 Whisper 专有名词注入框
-        ctk.CTkLabel(main_frame, text="Whisper 专有名词字典 (英文，用逗号分隔，纠正听写发音):", font=ctk.CTkFont(size=13),
+        ctk.CTkLabel(main_frame, text="Whisper 和大模型参考词表（人名、地名等，用逗号分隔）", font=ctk.CTkFont(size=13),
                      text_color=TEXT_MUTED).pack(anchor="w", padx=20, pady=(20, 5))
         self.entry_whisper_prompt = ctk.CTkEntry(main_frame, height=32, fg_color="#2A2A2A", border_width=1,
                                                  border_color="#3E3E42")
@@ -154,19 +162,36 @@ class SettingsWindow(ctk.CTkToplevel):
         # 🌟 翻译大模型自定义 Prompt
         ctk.CTkLabel(main_frame, text="自定义大模型提示词 (仅当任务中选择“自定义”时生效):", font=ctk.CTkFont(size=13),
                      text_color=TEXT_MUTED).pack(anchor="w", padx=20, pady=(20, 5))
-        self.textbox_prompt = ctk.CTkTextbox(main_frame, height=120, fg_color="#2A2A2A", border_width=1,
+        self.textbox_prompt = ctk.CTkTextbox(main_frame, height=100, fg_color="#2A2A2A", border_width=1,
                                              border_color="#3E3E42", font=ctk.CTkFont(size=13))
         self.textbox_prompt.insert("1.0", self.config.get("custom_prompt", ""))
         self.textbox_prompt.pack(fill="x", padx=20)
 
-        # 🌟 智能上下文开关
-        self.enable_context_var = ctk.BooleanVar(value=self.config.get("enable_context", False))
-        ctk.CTkSwitch(main_frame, text="开启 AI 全局语境纠错 (结合全文高频词与前后文，提升专业名词准确率)",
-                      variable=self.enable_context_var, font=ctk.CTkFont(size=13, weight="bold"),
-                      text_color=ACCENT_COLOR, progress_color=ACCENT_COLOR).pack(anchor="w", padx=20, pady=(20, 0))
+        row = ctk.CTkFrame(main_frame, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=(16, 4))
+        ctk.CTkLabel(row, text="上下文参考", font=ctk.CTkFont(size=14, weight="bold"),
+                     text_color=TEXT_MAIN).pack(side="left")
+        self.context_label = ctk.CTkLabel(row, text="", text_color=ACCENT_COLOR,
+                                          font=ctk.CTkFont(size=13, weight="bold"))
+        self.context_label.pack(side="right")
+        self.context_slider = ctk.CTkSlider(main_frame, from_=0, to=MAX_CONTEXT, number_of_steps=MAX_CONTEXT,
+                                            progress_color=ACCENT_COLOR, button_color=ACCENT_COLOR,
+                                            command=self.update_context_label)
+        self.context_slider.pack(fill="x", padx=20, pady=4)
+        ctk.CTkLabel(main_frame, text=f"0 为关闭，最多前后各 {MAX_CONTEXT} 段。仅本地 GGUF 模型使用，范围越大越慢。",
+                     text_color="#B0B0B0", font=ctk.CTkFont(size=12)).pack(anchor="w", padx=20)
+        self.correct_source_var = ctk.BooleanVar(value=self.config.get("correct_source", False))
+        self.correct_source_switch = ctk.CTkSwitch(
+            main_frame, text="同时修正源字幕中的明显听错词（额外校对一次）",
+            variable=self.correct_source_var, text_color=TEXT_MAIN, progress_color=ACCENT_COLOR)
+        self.correct_source_switch.pack(anchor="w", padx=20, pady=(8, 14))
+        self.context_slider.set(self.config["context_window"])
+        self.update_context_label(self.context_slider.get())
 
-        ctk.CTkButton(main_frame, text="✔ 保存并立即生效", font=ctk.CTkFont(size=14, weight="bold"), height=40,
-                      fg_color=ACCENT_COLOR, hover_color=ACCENT_HOVER, command=self.save).pack(pady=(20, 20))
+    def update_context_label(self, value):
+        count = context_size(value)
+        self.context_label.configure(text=f"前后各 {count} 段" if count else "关闭 · 只看当前段")
+        self.correct_source_switch.configure(state="normal" if count else "disabled")
 
     def browse_llm(self):
         path = filedialog.askopenfilename(title="选择 GGUF 模型文件", initialdir=MODELS_DIR,
@@ -179,7 +204,9 @@ class SettingsWindow(ctk.CTkToplevel):
         self.config["llm_path"] = self.entry_llm.get().strip()
         self.config["whisper_prompt"] = self.entry_whisper_prompt.get().strip()
         self.config["custom_prompt"] = self.textbox_prompt.get("1.0", "end-1c").strip()
-        self.config["enable_context"] = self.enable_context_var.get()
+        self.config["context_window"] = context_size(self.context_slider.get())
+        self.config["enable_context"] = self.config["context_window"] > 0
+        self.config["correct_source"] = self.correct_source_var.get()
 
         save_config(self.config)
         self.update_callback(self.config)
@@ -566,7 +593,6 @@ class ModernVideoTranslator(CTkDnD):
         try:
             from core.audio_extractor import AudioExtractor
             from core.speech_recognizer import SpeechRecognizer
-            from core.translator import SubtitleTranslator
             from core.subtitle_generator import SubtitleGenerator
         except Exception as e:
             print(f"[严重错误] 核心模块加载失败: {e}")
@@ -625,30 +651,27 @@ class ModernVideoTranslator(CTkDnD):
                 if s_lang not in ["源语言", "无(单语)"]: langs_to_translate.add(s_lang)
 
                 custom_prompt_text = self.config.get("custom_prompt", "")
-                # 🌟 全局高频词语境感知开关
-                enable_ctx = self.config.get("enable_context", False)
+                window = 0 if "基础机翻" in trans_style else self.config["context_window"]
+                correct_source = bool(window and self.config.get("correct_source", False))
+                card.update_progress(0.55, "结合上下文校对听写中..." if correct_source else "按词时间戳切分字幕中...")
+                base_segments = global_translator.prepare_segments(segments, window, correct_source, w_prompt)
+                if not self.is_processing: break
 
                 lang_results = {}
                 for lang in langs_to_translate:
-                    card.update_progress(0.6 + 0.1 * len(lang_results), f"Gemma 模型: 翻译至 [{lang}] 中...")
-                    lang_results[lang] = global_translator.translate(
-                        segments, target_lang=lang, style=trans_style,
-                        custom_prompt=custom_prompt_text, enable_context=enable_ctx
+                    card.update_progress(0.6 + 0.1 * len(lang_results), f"翻译至{lang}中...")
+                    lang_results[lang] = global_translator.translate_prepared(
+                        base_segments, target_lang=lang, style=trans_style,
+                        custom_prompt=custom_prompt_text, context_window=window, glossary=w_prompt
                     )
                     if not self.is_processing: break
 
                 if not self.is_processing: break
 
                 card.update_progress(0.95, f"正在渲染 {ext.upper()} 文件...")
-                if not langs_to_translate:
-                    base_segments = global_translator._split_long_segments(segments)
-                else:
-                    base_segments = list(lang_results.values())[0]
-
                 render_segments = []
-                for i in range(len(base_segments)):
-                    seg = base_segments[i]
-                    orig_text = seg.get('original_text', seg.get('text', ''))
+                for i, seg in enumerate(base_segments):
+                    orig_text = seg["text"]
 
                     main_t = orig_text if m_lang == "源语言" else lang_results[m_lang][i]['translated_text']
 

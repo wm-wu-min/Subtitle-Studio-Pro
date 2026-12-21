@@ -16,5 +16,7 @@
     "whisper_model": "medium (精准)",
     "custom_prompt": "你是一个严谨且精通多国文化的字幕组翻译专家。请将以下文本翻译为目标语言，必须要求信达雅、符合语境。请只输出最终的翻译结果，绝对不要输出拼音、解释或任何多余的标点。",
     "enable_context": true,
+    "context_window": 3,
+    "correct_source": false,
     "whisper_prompt": ""
 }

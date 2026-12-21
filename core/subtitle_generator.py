@@ -2,6 +2,11 @@ import pysubs2
 import os
 
 
+def _time_ms(segment):
+    start = round(segment["start"] * 1000)
+    return start, max(start + 1, round(segment["end"] * 1000))
+
+
 class SubtitleGenerator:
     """全面升级的字幕渲染引擎，支持 ASS, SRT, VTT, LRC 格式生成"""
 
@@ -25,14 +30,11 @@ class SubtitleGenerator:
 
         style = pysubs2.SSAStyle(fontname=font_name, fontsize=int(main_size), primarycolor=c_primary,
                                  outlinecolor=c_outline, borderstyle=border_style, outline=outline_w,
-                                 shadow=shadow_w, alignment=2, marginv=margin_v)
+                                 shadow=shadow_w, alignment=pysubs2.Alignment.BOTTOM_CENTER, marginv=margin_v)
         subs.styles["Default"] = style
 
         for seg in segments:
-            start_ms, end_ms = int(seg['start'] * 1000), int(seg['end'] * 1000)
-            char_count = len(seg.get('main_text', '')) + len(seg.get('sub_text', ''))
-            max_duration = min(1000 + char_count * 200, 8000)
-            if (end_ms - start_ms) > max_duration: end_ms = start_ms + max_duration
+            start_ms, end_ms = _time_ms(seg)
 
             main_text_fmt = f"{{\\fs{main_size}}}{seg.get('main_text', '')}"
             sub_text = seg.get('sub_text', '')
@@ -44,38 +46,32 @@ class SubtitleGenerator:
 
     def generate_srt(self, segments, output_path):
         """生成通用纯文本 SRT 字幕"""
-        subs = pysubs2.SSAFile()
-        for seg in segments:
-            start_ms, end_ms = int(seg['start'] * 1000), int(seg['end'] * 1000)
-            text = f"{seg.get('main_text', '')}\\N{seg.get('sub_text', '')}".strip("\\N").strip().replace("\\N", "\n")
-            subs.append(pysubs2.SSAEvent(start=start_ms, end=end_ms, text=text))
-        subs.save(output_path, format="srt")
-        print(f"[{__name__}] 成功生成 SRT 字幕文件: {os.path.basename(output_path)}")
+        self._generate_text(segments, output_path, "srt")
 
     def generate_vtt(self, segments, output_path):
         """生成 Web 通用 VTT 字幕"""
+        self._generate_text(segments, output_path, "vtt")
+
+    def _generate_text(self, segments, output_path, fmt):
         subs = pysubs2.SSAFile()
         for seg in segments:
-            start_ms, end_ms = int(seg['start'] * 1000), int(seg['end'] * 1000)
-            text = f"{seg.get('main_text', '')}\\N{seg.get('sub_text', '')}".strip("\\N").strip().replace("\\N", "\n")
+            start_ms, end_ms = _time_ms(seg)
+            text = "\\N".join(line for line in (seg.get("main_text"), seg.get("sub_text")) if line)
             subs.append(pysubs2.SSAEvent(start=start_ms, end=end_ms, text=text))
-        subs.save(output_path, format="vtt")
-        print(f"[{__name__}] 成功生成 VTT 字幕文件: {os.path.basename(output_path)}")
+        subs.save(output_path, format=fmt)
+        print(f"[{__name__}] 成功生成 {fmt.upper()} 字幕文件: {os.path.basename(output_path)}")
 
     def generate_lrc(self, segments, output_path):
         """🌟 新增：生成各大音乐播放器通用的动感 LRC 歌词文件"""
         with open(output_path, 'w', encoding='utf-8') as f:
             for seg in segments:
-                # 歌词时间轴格式: [mm:ss.xx]
-                start_mins = int(seg['start'] // 60)
-                start_secs = seg['start'] % 60
-                timestamp = f"[{start_mins:02d}:{start_secs:05.2f}]"
-
-                main_t = seg.get('main_text', '').strip()
-                sub_t = seg.get('sub_text', '').strip()
-
-                # 双语歌词，在同一时间点输出两行，播放器会自动显示双语
-                if main_t: f.write(f"{timestamp}{main_t}\n")
-                if sub_t: f.write(f"{timestamp}{sub_t}\n")
+                # 先舍入到百分秒再进位，避免出现 [00:60.00]。
+                minutes, remainder = divmod(round(seg["start"] * 100), 6000)
+                seconds, fraction = divmod(remainder, 100)
+                timestamp = f"[{minutes:02d}:{seconds:02d}.{fraction:02d}]"
+                for key in ("main_text", "sub_text"):
+                    line = " ".join(seg.get(key, "").split())
+                    if line:
+                        f.write(f"{timestamp}{line}\n")
 
         print(f"[{__name__}] 成功生成 LRC 歌词文件: {os.path.basename(output_path)}")
