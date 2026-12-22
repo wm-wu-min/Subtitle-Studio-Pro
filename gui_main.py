@@ -4,13 +4,22 @@ from tkinter import filedialog, colorchooser
 import os
 import subprocess
 import threading
+import tempfile
 import json
 import shutil
 from PIL import Image
 import sys
 import datetime
 
-from core.translator import DEFAULT_CONTEXT, MAX_CONTEXT, SubtitleTranslator, context_size
+from core.audio_extractor import AUDIO_EXTENSIONS, MEDIA_EXTENSIONS, AudioExtractor, use_lrc_vocals
+from core.audio_tracks import (
+    TRACK_MODES, SOURCE_TRACKS, TWO_STEMS, SIX_STEMS, TEN_STEMS, CUSTOM_STEMS,
+    TEN_LABELS, QUALITIES, STANDARD, HIGH, export_tracks,
+)
+from core.progress import SubtitleProgress
+from core.translator import (
+    DEFAULT_PERCENT, SubtitleTranslator, configured_percentage, context_percentage, release_translation_models,
+)
 
 # ==========================================
 # 🌟 原生拖拽支持库检测
@@ -79,8 +88,10 @@ DEFAULT_CONFIG = {
     "whisper_model": "small (均衡)",
     "whisper_prompt": "",
     "custom_prompt": "你是一个严谨且精通多国文化的字幕组翻译专家。请将以下文本翻译为目标语言，必须要求信达雅、符合语境。请只输出最终的翻译结果，绝对不要输出拼音、解释或任何多余的标点。",
-    "context_window": DEFAULT_CONTEXT,
-    "correct_source": False
+    "context_percent": DEFAULT_PERCENT,
+    "correct_source": False,
+    "separate_vocals": True,
+    "review_translation": True,
 }
 
 
@@ -89,9 +100,8 @@ def load_config():
         try:
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                 config = json.load(f)
-                # 兼容只有开关的配置，原来开启时固定参考前后各三段。
-                legacy = DEFAULT_CONTEXT if config.get("enable_context", True) else 0
-                config["context_window"] = context_size(config.get("context_window", legacy))
+                config["context_percent"] = configured_percentage(config)
+                config.pop("context_window", None)
                 return {**DEFAULT_CONFIG, **config}
         except Exception:
             pass
@@ -124,7 +134,7 @@ class SettingsWindow(ctk.CTkToplevel):
         super().__init__(master)
         self.title("⚙️ 高级设置中心")
         self.geometry("580x640")
-        self.minsize(560, 610)
+        self.minsize(560, 630)
         self.configure(fg_color=BG_COLOR)
         self.config = config
         self.update_callback = update_callback
@@ -139,7 +149,7 @@ class SettingsWindow(ctk.CTkToplevel):
         main_frame.pack(fill="both", expand=True, padx=20, pady=(20, 12))
 
         ctk.CTkLabel(main_frame, text="系统与 AI 模型全局配置", font=ctk.CTkFont(size=18, weight="bold"),
-                     text_color=TEXT_MAIN).pack(pady=(15, 15))
+                     text_color=TEXT_MAIN).pack(pady=(12, 8))
 
         ctk.CTkLabel(main_frame, text="本地大语言模型 (GGUF) 路径:", font=ctk.CTkFont(size=13),
                      text_color=TEXT_MUTED).pack(anchor="w", padx=20, pady=(0, 5))
@@ -152,8 +162,8 @@ class SettingsWindow(ctk.CTkToplevel):
                       command=self.browse_llm).pack(side="right")
 
         # 🌟 Whisper 专有名词注入框
-        ctk.CTkLabel(main_frame, text="Whisper 和大模型参考词表（人名、地名等，用逗号分隔）", font=ctk.CTkFont(size=13),
-                     text_color=TEXT_MUTED).pack(anchor="w", padx=20, pady=(20, 5))
+        ctk.CTkLabel(main_frame, text="参考词表（逗号分隔，可填 原词=译法，听写时只用原词）", font=ctk.CTkFont(size=13),
+                     text_color=TEXT_MUTED).pack(anchor="w", padx=20, pady=(12, 5))
         self.entry_whisper_prompt = ctk.CTkEntry(main_frame, height=32, fg_color="#2A2A2A", border_width=1,
                                                  border_color="#3E3E42")
         self.entry_whisper_prompt.insert(0, self.config.get("whisper_prompt", ""))
@@ -161,8 +171,8 @@ class SettingsWindow(ctk.CTkToplevel):
 
         # 🌟 翻译大模型自定义 Prompt
         ctk.CTkLabel(main_frame, text="自定义大模型提示词 (仅当任务中选择“自定义”时生效):", font=ctk.CTkFont(size=13),
-                     text_color=TEXT_MUTED).pack(anchor="w", padx=20, pady=(20, 5))
-        self.textbox_prompt = ctk.CTkTextbox(main_frame, height=100, fg_color="#2A2A2A", border_width=1,
+                     text_color=TEXT_MUTED).pack(anchor="w", padx=20, pady=(12, 5))
+        self.textbox_prompt = ctk.CTkTextbox(main_frame, height=82, fg_color="#2A2A2A", border_width=1,
                                              border_color="#3E3E42", font=ctk.CTkFont(size=13))
         self.textbox_prompt.insert("1.0", self.config.get("custom_prompt", ""))
         self.textbox_prompt.pack(fill="x", padx=20)
@@ -174,24 +184,33 @@ class SettingsWindow(ctk.CTkToplevel):
         self.context_label = ctk.CTkLabel(row, text="", text_color=ACCENT_COLOR,
                                           font=ctk.CTkFont(size=13, weight="bold"))
         self.context_label.pack(side="right")
-        self.context_slider = ctk.CTkSlider(main_frame, from_=0, to=MAX_CONTEXT, number_of_steps=MAX_CONTEXT,
+        self.context_slider = ctk.CTkSlider(main_frame, from_=0, to=100, number_of_steps=100,
                                             progress_color=ACCENT_COLOR, button_color=ACCENT_COLOR,
                                             command=self.update_context_label)
         self.context_slider.pack(fill="x", padx=20, pady=4)
-        ctk.CTkLabel(main_frame, text=f"0 为关闭，最多前后各 {MAX_CONTEXT} 段。仅本地 GGUF 模型使用，范围越大越慢。",
+        ctk.CTkLabel(main_frame, text="按整份字幕的段数计算。0% 只看当前句，100% 尽量参考全篇，受模型容量限制。",
                      text_color="#B0B0B0", font=ctk.CTkFont(size=12)).pack(anchor="w", padx=20)
         self.correct_source_var = ctk.BooleanVar(value=self.config.get("correct_source", False))
         self.correct_source_switch = ctk.CTkSwitch(
-            main_frame, text="同时修正源字幕中的明显听错词（额外校对一次）",
+            main_frame, text="校对听写原文（结合读音、词表和上下文）",
             variable=self.correct_source_var, text_color=TEXT_MAIN, progress_color=ACCENT_COLOR)
-        self.correct_source_switch.pack(anchor="w", padx=20, pady=(8, 14))
-        self.context_slider.set(self.config["context_window"])
+        self.correct_source_switch.pack(anchor="w", padx=20, pady=(6, 0))
+        self.review_var = ctk.BooleanVar(value=self.config.get("review_translation", True))
+        ctk.CTkSwitch(main_frame, text="复核译文（检查语义、漏译、重复和残留原文）",
+                      variable=self.review_var, text_color=TEXT_MAIN, progress_color=ACCENT_COLOR
+                      ).pack(anchor="w", padx=20, pady=(9, 0))
+        self.vocals_var = ctk.BooleanVar(value=self.config.get("separate_vocals", True))
+        ctk.CTkSwitch(main_frame, text="Demucs 人声分离（仅纯音频生成 LRC，视频始终跳过）",
+                      variable=self.vocals_var, text_color=TEXT_MAIN, progress_color=ACCENT_COLOR
+                      ).pack(anchor="w", padx=20, pady=(9, 12))
+        self.context_slider.set(configured_percentage(self.config))
         self.update_context_label(self.context_slider.get())
 
     def update_context_label(self, value):
-        count = context_size(value)
-        self.context_label.configure(text=f"前后各 {count} 段" if count else "关闭 · 只看当前段")
-        self.correct_source_switch.configure(state="normal" if count else "disabled")
+        percent = context_percentage(value)
+        hint = {0: " · 单句", 100: " · 全篇"}.get(percent, "")
+        self.context_label.configure(text=f"{percent}%{hint}")
+        self.correct_source_switch.configure(state="normal" if percent else "disabled")
 
     def browse_llm(self):
         path = filedialog.askopenfilename(title="选择 GGUF 模型文件", initialdir=MODELS_DIR,
@@ -204,13 +223,20 @@ class SettingsWindow(ctk.CTkToplevel):
         self.config["llm_path"] = self.entry_llm.get().strip()
         self.config["whisper_prompt"] = self.entry_whisper_prompt.get().strip()
         self.config["custom_prompt"] = self.textbox_prompt.get("1.0", "end-1c").strip()
-        self.config["context_window"] = context_size(self.context_slider.get())
-        self.config["enable_context"] = self.config["context_window"] > 0
+        self.config["context_percent"] = context_percentage(self.context_slider.get())
+        self.config["enable_context"] = self.config["context_percent"] > 0
+        self.config.pop("context_window", None)
         self.config["correct_source"] = self.correct_source_var.get()
+        self.config["review_translation"] = self.review_var.get()
+        self.config["separate_vocals"] = self.vocals_var.get()
 
         save_config(self.config)
         self.update_callback(self.config)
         self.destroy()
+
+
+SUBTITLES = "字幕翻译"
+SEPARATE = "分离音轨"
 
 
 class VideoTaskCard(ctk.CTkFrame):
@@ -221,6 +247,11 @@ class VideoTaskCard(ctk.CTkFrame):
         self.delete_callback = delete_callback
         self.config = config
         self.is_completed = False
+        self.task_var = ctk.StringVar(value=SUBTITLES)
+        self.track_mode = ctk.StringVar(value=TWO_STEMS)
+        self.track_quality = ctk.StringVar(value=STANDARD)
+        self.stem_vars = {key: ctk.BooleanVar(value=True) for key in TEN_LABELS}
+        self.cpu_only = ctk.BooleanVar(value=False)
 
         self.format_var = ctk.StringVar(value="ASS (高级排版)")
         self.trans_style_var = ctk.StringVar(value="自然口语 (推荐)")
@@ -249,7 +280,13 @@ class VideoTaskCard(ctk.CTkFrame):
         self.lbl_thumb.grid(row=0, column=0, rowspan=2, padx=15, pady=15, sticky="nw")
 
         info_frame = ctk.CTkFrame(self, fg_color="transparent")
-        info_frame.grid(row=0, column=1, padx=5, pady=(15, 0), sticky="nw")
+        info_frame.grid(row=0, column=1, padx=5, pady=(15, 0), sticky="new")
+        self.mode_switch = ctk.CTkSegmentedButton(
+            info_frame, values=[SUBTITLES, SEPARATE], variable=self.task_var, height=32,
+            selected_color=ACCENT_COLOR, selected_hover_color=ACCENT_HOVER,
+            unselected_color="#303030", unselected_hover_color="#404040",
+            command=self.update_menus)
+        self.mode_switch.pack(side="right", padx=(12, 0), anchor="n")
 
         self.lbl_title = ctk.CTkLabel(info_frame, text=self.filename, font=ctk.CTkFont(size=18, weight="bold"),
                                       text_color=TEXT_MAIN)
@@ -278,11 +315,45 @@ class VideoTaskCard(ctk.CTkFrame):
         self._create_size_config(self.settings_frame, 0, 5)
         self._create_color_config(self.settings_frame, 0, 6)
 
+        self.tracks_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self.track_menu = self._create_setting_menu(
+            self.tracks_frame, 0, 0, "分离方式", self.track_mode, list(TRACK_MODES), 224)
+        self.track_menu.configure(command=self.update_menus)
+        self.quality_menu = self._create_setting_menu(
+            self.tracks_frame, 0, 1, "分离质量", self.track_quality, list(QUALITIES), 94)
+        self.quality_menu.configure(command=self.update_menus)
+        self.cpu_switch = ctk.CTkSwitch(self.tracks_frame, text="仅用 CPU", variable=self.cpu_only,
+                                        command=self.update_menus, text_color=TEXT_MAIN,
+                                        progress_color=ACCENT_COLOR, width=106)
+        self.cpu_switch.grid(row=0, column=2, padx=(10, 14), sticky="sw")
+        self.track_hint = ctk.CTkLabel(self.tracks_frame, text="", text_color=TEXT_MUTED,
+                                       justify="left", anchor="w", font=ctk.CTkFont(size=12))
+        self.track_hint.grid(row=0, column=3, padx=6, sticky="sw")
+
+        self.custom_frame = ctk.CTkFrame(self.tracks_frame, fg_color="#222222", corner_radius=8)
+        for i, (key, label) in enumerate(TEN_LABELS.items()):
+            box = ctk.CTkCheckBox(self.custom_frame, text=label, variable=self.stem_vars[key],
+                                  command=self.update_menus, width=78, checkbox_width=18, checkbox_height=18,
+                                  text_color=TEXT_MAIN, fg_color=ACCENT_COLOR, hover_color=ACCENT_HOVER)
+            box.grid(row=i // 5, column=i % 5, padx=(12, 2), pady=6, sticky="w")
+        for i, label in enumerate(("全选", "清空")):
+            button = ctk.CTkButton(self.custom_frame, text=label, width=62, height=24,
+                                    fg_color="#383838", hover_color=ACCENT_HOVER,
+                                    command=lambda value=i == 0: self.select_stems(value))
+            button.grid(row=i, column=5, padx=(6, 12), pady=5)
+        self.stem_count = ctk.CTkLabel(self.custom_frame, text="", text_color=TEXT_MUTED, width=90)
+        self.stem_count.grid(row=0, column=6, rowspan=2, padx=(0, 12))
+
         self.progress_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.progress_bar = ctk.CTkProgressBar(self.progress_frame, height=14, corner_radius=7,
+        self.progress_bar = ctk.CTkProgressBar(self.progress_frame, height=18, corner_radius=9,
                                                progress_color=ACCENT_COLOR, fg_color="#333333")
         self.progress_bar.set(0)
-        self.progress_bar.pack(side="left", fill="x", expand=True, padx=(0, 20))
+        self.progress_bar.pack(side="left", fill="x", expand=True)
+        self.progress_target = 0.0
+        self.progress_job = None
+        self.lbl_percent = ctk.CTkLabel(self.progress_frame, text="0.0%", width=64, text_color=TEXT_MAIN,
+                                       font=ctk.CTkFont(family="Consolas", size=15, weight="bold"))
+        self.lbl_percent.pack(side="left", padx=(6, 12))
 
         self.lbl_status = ctk.CTkLabel(self.progress_frame, text="队列等待中...",
                                        font=ctk.CTkFont(size=13, weight="bold"), text_color=TEXT_MUTED, width=130,
@@ -294,25 +365,88 @@ class VideoTaskCard(ctk.CTkFrame):
                                         command=lambda: self.delete_callback(self))
         self.btn_delete.grid(row=0, column=2, padx=15, pady=15, sticky="ne")
 
-    def update_menus(self):
-        pass
+    def select_stems(self, value):
+        for var in self.stem_vars.values():
+            var.set(value)
+        self.update_menus()
+
+    def selected_stems(self):
+        return tuple(key for key, var in self.stem_vars.items() if var.get())
+
+    def update_menus(self, _value=None):
+        if self.is_completed or self.progress_frame.winfo_manager():
+            return
+        if self.task_var.get() == SEPARATE:
+            self.settings_frame.grid_remove()
+            self.tracks_frame.grid(row=1, column=1, padx=5, pady=(0, 15), sticky="sw")
+            mode = self.track_mode.get()
+            if mode == CUSTOM_STEMS:
+                self.custom_frame.grid(row=1, column=0, columnspan=4, sticky="w", pady=(12, 0))
+                count = len(self.selected_stems())
+                self.stem_count.configure(text=f"已选 {count} / 10" if count else "至少选一轨",
+                                          text_color=TEXT_MUTED if count else STOP_COLOR)
+            else:
+                self.custom_frame.grid_remove()
+            if mode == SOURCE_TRACKS:
+                self.cpu_switch.grid_remove()
+                self.quality_menu.master.grid_remove()
+                self.track_hint.configure(text="FFmpeg · 每条原音轨导出一份 WAV，保留采样率和声道数")
+            else:
+                self.quality_menu.master.grid()
+                self.cpu_switch.grid()
+                hint = {
+                    SIX_STEMS: "人声、鼓、吉他、钢琴、贝斯、其他",
+                    TEN_STEMS: "主唱、和声和四轨鼓组优先用 GPU",
+                    CUSTOM_STEMS: "只导出勾选项，自动跳过无关的细分",
+                }.get(mode, "显存不足时自动使用 CPU")
+                if self.cpu_only.get():
+                    hint = "所有分离步骤均使用 CPU"
+                detail = "高质量耗时较长" if self.track_quality.get() == HIGH else "立体声"
+                self.track_hint.configure(text=f"{hint}\n44.1 kHz / 24 位 WAV · {detail}")
+        else:
+            self.tracks_frame.grid_remove()
+            self.settings_frame.grid(row=1, column=1, padx=5, pady=(0, 15), sticky="sw")
 
     def show_progress_mode(self):
+        if self.progress_job is not None:
+            self.after_cancel(self.progress_job)
+            self.progress_job = None
+        self.progress_target = 0.0
+        self.progress_bar.set(0)
+        self.lbl_percent.configure(text="0.0%")
+        if hasattr(self, "media_info"):
+            self.lbl_info.configure(text=self.media_info, text_color=TEXT_MUTED)
         self.settings_frame.grid_remove()
+        self.tracks_frame.grid_remove()
+        self.mode_switch.configure(state="disabled")
         self.btn_delete.configure(state="disabled")
         self.progress_frame.grid(row=1, column=1, padx=5, pady=(0, 15), sticky="ew")
 
     def show_settings_mode(self):
         if not self.is_completed:
             self.progress_frame.grid_remove()
-            self.settings_frame.grid(row=1, column=1, padx=5, pady=(0, 15), sticky="sw")
+            self.mode_switch.configure(state="normal")
+            self.update_menus()
             self.btn_delete.configure(state="normal")
+
+    def _advance_progress(self):
+        # 仅向已完成的进度平滑移动，等待模型时不估算或虚增。
+        current = self.progress_bar.get()
+        remaining = self.progress_target - current
+        step = min(0.018, max(0.001, remaining * 0.22))
+        value = self.progress_target if remaining <= step else current + step
+        self.progress_bar.set(value)
+        self.lbl_percent.configure(text=f"{int(value * 1000 + 1e-8) / 10:.1f}%")
+        self.progress_job = self.after(16, self._advance_progress) if value < self.progress_target else None
 
     def update_progress(self, value, text, is_error=False, is_done=False):
         def _safe_update():
-            self.progress_bar.set(value)
+            self.progress_target = 1.0 if is_done else max(self.progress_target, min(value, 0.999))
+            if self.progress_job is None:
+                self._advance_progress()
             self.lbl_status.configure(text=text)
             if is_error:
+                self.lbl_info.configure(text=text, text_color=STOP_COLOR)
                 self.progress_bar.configure(progress_color=STOP_COLOR)
                 self.lbl_status.configure(text_color=STOP_COLOR)
             elif is_done:
@@ -390,7 +524,7 @@ class VideoTaskCard(ctk.CTkFrame):
                 mins, secs = divmod(int(duration_sec), 60)
 
                 thumb_path = os.path.join(THUMB_DIR, f"thumb_{abs(hash(self.video_path))}.jpg")
-                is_audio = self.video_path.lower().endswith(('.mp3', '.wav', '.flac', '.m4a'))
+                is_audio = self.video_path.lower().endswith(AUDIO_EXTENSIONS)
 
                 if not os.path.exists(thumb_path):
                     if is_audio:
@@ -408,7 +542,8 @@ class VideoTaskCard(ctk.CTkFrame):
         threading.Thread(target=task, daemon=True).start()
 
     def update_ui_info(self, size_mb, duration_str, thumb_path, is_audio=False):
-        self.lbl_info.configure(text=f"{duration_str}  •  {size_mb:.1f} MB")
+        self.media_info = f"{duration_str}  •  {size_mb:.1f} MB"
+        self.lbl_info.configure(text=self.media_info)
         if os.path.exists(thumb_path):
             try:
                 img = Image.open(thumb_path)
@@ -516,8 +651,8 @@ class ModernVideoTranslator(CTkDnD):
         self.scrollable_frame.grid_columnconfigure(0, weight=1)
 
         self.empty_label = ctk.CTkLabel(self.list_container,
-                                        text="列表为空\n\n可点击右上角「+ 导入影音」\n或 直接将媒体文件拖入此窗口",
-                                        font=ctk.CTkFont(size=16), text_color="#333333", justify="center")
+                                        text="导入影音，或将文件拖到这里\n\n在任务卡上选择「字幕翻译」或「分离音轨」",
+                                        font=ctk.CTkFont(size=16), text_color=TEXT_MUTED, justify="center")
         self.empty_label.place(relx=0.5, rely=0.4, anchor="center")
 
     def save_whisper_choice(self, choice):
@@ -531,9 +666,8 @@ class ModernVideoTranslator(CTkDnD):
     def handle_drop(self, event):
         if self.is_processing: return
         files = self.tk.splitlist(event.data)
-        valid_exts = ('.mp4', '.mkv', '.mov', '.avi', '.mp3', '.wav', '.flac', '.m4a')
         for f in files:
-            if f.lower().endswith(valid_exts): self.add_task_card(f)
+            if f.lower().endswith(MEDIA_EXTENSIONS): self.add_task_card(f)
 
     def open_settings(self):
         SettingsWindow(self, self.config, self.on_config_updated)
@@ -552,7 +686,7 @@ class ModernVideoTranslator(CTkDnD):
     def add_videos(self):
         if self.is_processing: return
         files = filedialog.askopenfilenames(title="导入媒体文件", initialdir=INPUT_DIR, filetypes=[
-            ("Media Files", "*.mp4 *.mkv *.mov *.avi *.mp3 *.wav *.flac *.m4a")])
+            ("Media Files", " ".join("*" + ext for ext in MEDIA_EXTENSIONS))])
         for f in files: self.add_task_card(f)
 
     def add_task_card(self, video_path):
@@ -591,84 +725,147 @@ class ModernVideoTranslator(CTkDnD):
 
     def _process_all_tasks_thread(self):
         try:
-            from core.audio_extractor import AudioExtractor
-            from core.speech_recognizer import SpeechRecognizer
-            from core.subtitle_generator import SubtitleGenerator
+            output_dir = self.output_dir.get()
+            os.makedirs(output_dir, exist_ok=True)
+            self._process_queue(output_dir)
         except Exception as e:
-            print(f"[严重错误] 核心模块加载失败: {e}")
+            print(f"[严重错误] 无法处理队列: {e}")
+        finally:
             self.after(0, self._reset_ui_after_process)
-            return
 
-        output_dir = self.output_dir.get()
-        os.makedirs(output_dir, exist_ok=True)
-        global_translator = SubtitleTranslator()
+    def _export_tracks(self, card, output_dir):
+        mode = card.track_mode.get()
+        cpu_only = card.cpu_only.get()
+        selected = card.selected_stems() if mode == CUSTOM_STEMS else None
+        if mode == CUSTOM_STEMS and not selected:
+            raise ValueError("自定义分轨请至少勾选一轨")
+        if mode != SOURCE_TRACKS and not cpu_only:
+            release_translation_models()
+        name = "FFmpeg 提取音轨" if mode == SOURCE_TRACKS else "准备分轨"
 
+        def set_stage(label):
+            nonlocal name
+            name = label
+
+        def report(fraction):
+            if not self.is_processing:
+                raise InterruptedError
+            card.update_progress(min(fraction, 0.999), name)
+
+        folder = export_tracks(card.video_path, output_dir, MODELS_DIR, mode,
+                               cpu_only=cpu_only, progress=report, on_stage=set_stage,
+                               selected=selected, quality=card.track_quality.get())
+        card.is_completed = True
+        card.update_progress(1.0, f"已导出至 {folder.name}", is_done=True)
+
+    def _process_queue(self, output_dir):
         for card in self.task_cards:
             if not self.is_processing: break
             if card.is_completed: continue
 
-            base_name = os.path.splitext(card.filename)[0]
-            audio_path = os.path.join(WORKSPACE_DIR, f"{base_name}_temp.wav")
-
-            ext_full = card.format_var.get().lower()
-            if "srt" in ext_full:
-                ext = "srt"
-            elif "vtt" in ext_full:
-                ext = "vtt"
-            elif "lrc" in ext_full:
-                ext = "lrc"
-            else:
-                ext = "ass"
-
-            ass_path = os.path.join(output_dir, f"{base_name}.{ext}")
-
+            audio_path = None
             try:
+                if card.task_var.get() == SEPARATE:
+                    self._export_tracks(card, output_dir)
+                    continue
+
+                from core.speech_recognizer import SpeechRecognizer
+                from core.subtitle_generator import SubtitleGenerator
+
+                translator = SubtitleTranslator()
+                base_name = os.path.splitext(card.filename)[0]
+                ext = card.format_var.get().split()[0].lower()
+                ass_path = os.path.join(output_dir, f"{base_name}.{ext}")
                 model_size = self.global_whisper_var.get().split()[0]
                 m_lang = card.main_lang_var.get()
                 s_lang = card.sub_lang_var.get()
                 trans_style = card.trans_style_var.get()
 
-                card.update_progress(0.1, "提取无损音频中...")
-                extractor = AudioExtractor()
-                extractor.extract(card.video_path, audio_path)
+                with tempfile.NamedTemporaryFile(dir=WORKSPACE_DIR, suffix=".wav", delete=False) as tmp:
+                    audio_path = tmp.name
+                config = self.config.copy()
+                vocals = use_lrc_vocals(card.video_path, ext, config.get("separate_vocals", True))
+                langs_to_translate = list(dict.fromkeys(
+                    lang for lang in (m_lang, s_lang) if lang not in ("源语言", "无(单语)")))
+                custom_prompt_text = config.get("custom_prompt", "")
+                basic = "基础机翻" in trans_style
+                percent = 0 if basic else configured_percentage(config)
+                correct_source = bool(percent and config.get("correct_source", False))
+                review = not basic and config.get("review_translation", True)
+
+                def report(value, label):
+                    if not self.is_processing:
+                        raise InterruptedError
+                    card.update_progress(value, label)
+
+                progress = SubtitleProgress(langs_to_translate, vocals, correct_source, review, report)
+
+                def audio_progress(fraction):
+                    name = "Demucs 分离人声" if vocals else "提取音频"
+                    progress.update("音频", fraction, 1, f"{name} {fraction:.0%}")
+
+                def asr_progress(fraction):
+                    progress.update("听写", fraction, 1, f"Whisper 听写 {fraction:.0%}")
+
+                audio_progress(0)
+                if vocals:
+                    from core.vocals import extract_vocals
+
+                    extract_vocals(card.video_path, audio_path, MODELS_DIR, audio_progress)
+                else:
+                    AudioExtractor().extract(card.video_path, audio_path, progress=audio_progress)
                 if not self.is_processing: break
 
-                card.update_progress(0.4, "AI 语音听写转录中 (提取真实源语言)...")
+                progress.update("听写", 0, 1, "加载 Whisper 模型…")
                 whisper_models_dir = os.path.join(MODELS_DIR, "whisper")
                 os.makedirs(whisper_models_dir, exist_ok=True)
                 recognizer = SpeechRecognizer(model_size=model_size, models_dir=whisper_models_dir)
 
-                whisper_task = "translate" if "基础机翻" in trans_style else "transcribe"
+                whisper_task = "translate" if basic else "transcribe"
 
                 # 🌟 核心：提取用户输入的 Whisper 专有名词引导词，并传给底层
-                w_prompt = self.config.get("whisper_prompt", "")
-                segments = recognizer.transcribe(audio_path, task=whisper_task, initial_prompt=w_prompt)
+                w_prompt = config.get("whisper_prompt", "")
+                try:
+                    asr_progress(0)
+                    segments = recognizer.transcribe(audio_path, task=whisper_task, initial_prompt=w_prompt,
+                                                     vocals=vocals, progress=asr_progress)
+                finally:
+                    # Whisper 和 GGUF 使用不同的显存分配器，切换时归还 PyTorch 的空闲缓存。
+                    used_cuda = recognizer.device == "cuda"
+                    del recognizer
+                    if used_cuda:
+                        import torch
+                        torch.cuda.empty_cache()
 
                 if not self.is_processing: break
 
-                langs_to_translate = set()
-                if m_lang not in ["源语言"]: langs_to_translate.add(m_lang)
-                if s_lang not in ["源语言", "无(单语)"]: langs_to_translate.add(s_lang)
+                def show_proofread(done, total):
+                    progress.update("校对听写", done, total)
 
-                custom_prompt_text = self.config.get("custom_prompt", "")
-                window = 0 if "基础机翻" in trans_style else self.config["context_window"]
-                correct_source = bool(window and self.config.get("correct_source", False))
-                card.update_progress(0.55, "结合上下文校对听写中..." if correct_source else "按词时间戳切分字幕中...")
-                base_segments = global_translator.prepare_segments(segments, window, correct_source, w_prompt)
+                progress.update("切分", 0, 1, "按词时间戳切分字幕…")
+                base_segments = translator.prepare_segments(
+                    segments, context_percent=percent, correct_source=correct_source,
+                    glossary=w_prompt, on_progress=show_proofread)
                 if not self.is_processing: break
+                if not base_segments:
+                    raise ValueError("未识别到有效字幕，请检查音轨或更换听写模型")
 
                 lang_results = {}
                 for lang in langs_to_translate:
-                    card.update_progress(0.6 + 0.1 * len(lang_results), f"翻译至{lang}中...")
-                    lang_results[lang] = global_translator.translate_prepared(
+                    def show_translation(stage, done, total):
+                        progress.update(lang + stage, done, total)
+
+                    progress.update(lang + "翻译", 0, len(base_segments), f"准备{lang}翻译…")
+                    lang_results[lang] = translator.translate_prepared(
                         base_segments, target_lang=lang, style=trans_style,
-                        custom_prompt=custom_prompt_text, context_window=window, glossary=w_prompt
+                        custom_prompt=custom_prompt_text, context_percent=percent, glossary=w_prompt,
+                        review=review, on_progress=show_translation
                     )
                     if not self.is_processing: break
 
                 if not self.is_processing: break
 
-                card.update_progress(0.95, f"正在渲染 {ext.upper()} 文件...")
+                progress.update("导出", 0, 1, f"正在写入 {ext.upper()} 文件…")
                 render_segments = []
                 for i, seg in enumerate(base_segments):
                     orig_text = seg["text"]
@@ -699,15 +896,16 @@ class ModernVideoTranslator(CTkDnD):
                 card.is_completed = True
                 card.update_progress(1.0, "✅ 任务完成", is_done=True)
 
+            except InterruptedError:
+                break
             except Exception as e:
-                card.update_progress(1.0, f"❌ 处理出错，请查看控制台", is_error=True)
+                reason = str(e) if isinstance(e, ValueError) else "处理出错，请查看控制台"
+                card.update_progress(0, f"❌ {reason}", is_error=True)
                 import traceback
                 traceback.print_exc()
             finally:
-                if os.path.exists(audio_path):
+                if audio_path and os.path.exists(audio_path):
                     os.remove(audio_path)
-
-        self.after(0, self._reset_ui_after_process)
 
     def _reset_ui_after_process(self):
         self.is_processing = False

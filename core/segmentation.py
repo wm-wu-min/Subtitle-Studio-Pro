@@ -65,7 +65,11 @@ def _aligned_words(segment, text):
         if not (0 <= start <= end < math.inf) or (words and start < words[-1].end - 0.001):
             return []
         # Whisper 会把 I'm、专有名词等拆成多个词元。恢复完整单词再选断点。
-        if words and re.search(r"[A-Za-z0-9'’]$", words[-1].text) and re.match(r"[A-Za-z0-9'’]", piece):
+        if words and (
+            (re.search(r"[A-Za-z0-9'’]$", words[-1].text) and re.match(r"[A-Za-z0-9'’]", piece))
+            or piece[0] in "ーゃゅょぁぃぅぇぉャュョァィゥェォ"
+            or (words[-1].text[-1] in ".," and piece[0].isdigit() and words[-1].text[0].isdigit())
+        ):
             previous = words.pop()
             piece = previous.text + piece
             start = previous.start
@@ -132,11 +136,12 @@ def _split_phrase(words, max_width, max_seconds):
         i = stop
 
 
-def split_segments(segments, max_width=MAX_WIDTH, max_seconds=MAX_SECONDS):
+def split_segments(segments, max_width=MAX_WIDTH, max_seconds=MAX_SECONDS, keep_groups=False):
     if max_width < 2 or max_seconds <= 0:
         raise ValueError("字幕宽度至少为 2，时长必须为正数")
     result = []
-    for segment in segments:
+    for group, segment in enumerate(segments):
+        first = len(result)
         text = " ".join(segment["text"].split())
         if not text:
             continue
@@ -148,14 +153,21 @@ def split_segments(segments, max_width=MAX_WIDTH, max_seconds=MAX_SECONDS):
             words = list(_interpolate(text, start, end, max_width))
 
         phrase = []
+        remaining_width = _width(text)
+        phrase_width = 0
         for word in words:
             if phrase and phrase[-1].end > phrase[0].start and word.end > word.start:
                 gap = word.start - phrase[-1].end
                 # 日语和中文歌词的句间空格即使只伴随短暂停顿，也常表示下一句。
                 spaced = word.text.startswith(" ") and east_asian_width(word.text.lstrip()[0]) in "WF"
-                if gap >= PAUSE_SECONDS or (spaced and gap >= 0.18 and word.start - phrase[0].start >= 1):
+                # 短称呼、助词等不要因微小停顿独立成行。
+                if gap >= PAUSE_SECONDS or (spaced and gap >= 0.18 and min(remaining_width, phrase_width) >= 12
+                                            and word.start - phrase[0].start >= 1):
                     result.extend(_split_phrase(phrase, max_width, max_seconds))
                     phrase = []
+                    phrase_width = 0
+            phrase_width += _width(word.text)
+            remaining_width -= _width(word.text)
             token = word.text.strip()
             if _width(token) > max_width or (
                 word.end - word.start > max_seconds and (" " in token or _width(token) > len(token))
@@ -164,6 +176,9 @@ def split_segments(segments, max_width=MAX_WIDTH, max_seconds=MAX_SECONDS):
             else:
                 phrase.append(word)
         result.extend(_split_phrase(phrase, max_width, max_seconds))
+        if keep_groups and len(result) - first > 1:
+            for line in result[first:]:
+                line["group"] = group
 
     # 对重叠的识别段收短上一行，避免播放器同时显示两组字幕。
     for prev, cur in zip(result, result[1:]):
