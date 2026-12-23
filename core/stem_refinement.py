@@ -2,15 +2,11 @@
 
 import torch
 
+from .compute import CudaProviderError
 from .stem_models import DRUMS, KARAOKE, ensure_weight
-
 
 VOICES = ("lead", "backing")
 DRUM_NAMES = {"bombo": "kick", "redoblante": "snare", "platillos": "cymbals", "toms": "toms"}
-
-
-class CudaProviderError(RuntimeError):
-    """ONNX Runtime 无法启动或执行 CUDA 推理。"""
 
 
 def _kara_session(path, device):
@@ -86,11 +82,11 @@ def split_voices(vocals, models_dir, overlap, progress, *, device="cpu"):
         left = start - guard
         a, b = max(0, left), min(length, left + size)
         chunk = torch.zeros(2, size)
-        chunk[:, a - left:b - left] = vocals[:, a:b] / peak
+        chunk[:, a - left : b - left] = vocals[:, a:b] / peak
         result = _kara_chunk(session, chunk, window)
         end = min(length, start + span)
         count = end - start
-        backing[:, start:end] += result[:, guard:guard + count] * taper[:count]
+        backing[:, start:end] += result[:, guard : guard + count] * taper[:count]
         weights[start:end] += taper[:count]
         if end == length:
             break
@@ -121,8 +117,17 @@ def split_drums(drums, models_dir, overlap, progress, *, device="cpu"):
 
     ref = drums.mean(dim=0)
     mean, std = ref.mean(), ref.std(unbiased=False) + 1e-8
-    out = apply_model(model, ((drums - mean) / std)[None], shifts=0, split=True,
-                      segment=8, overlap=overlap, device=device, num_workers=0, callback=callback)[0]
+    out = apply_model(
+        model,
+        ((drums - mean) / std)[None],
+        shifts=0,
+        split=True,
+        segment=8,
+        overlap=overlap,
+        device=device,
+        num_workers=0,
+        callback=callback,
+    )[0]
     out.mul_(std).add_(mean / len(model.sources))
     progress(1)
     return {DRUM_NAMES[k]: track for k, track in zip(model.sources, out)}

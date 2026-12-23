@@ -1,11 +1,10 @@
 """把显示行组成语义段。模型只返回编号和文字，时间轴始终由调用方保管。"""
 
-from difflib import SequenceMatcher
-from functools import lru_cache
 import json
 import re
 import unicodedata
-
+from difflib import SequenceMatcher
+from functools import lru_cache
 
 _KANA = re.compile(r"[ぁ-ゖァ-ヺｦ-ﾝ]")
 _DIGITS = re.compile(r"\d+")
@@ -48,6 +47,7 @@ def blocks(lines, window):
 @lru_cache(maxsize=1)
 def _kana_reader():
     from pykakasi import kakasi
+
     return kakasi()
 
 
@@ -91,7 +91,9 @@ def apply_correction(text, suggestion, evidence, japanese=False):
         return text
     if japanese and re.search("[一-龥ァ-ヺ]", old) and re.fullmatch("[ぁ-ゖー]+", new):
         return text  # 不要把原文整段替换成读音标注
-    if japanese and re.findall("ない|ません|ぬ|ねえ|ねー", old) != re.findall("ない|ません|ぬ|ねえ|ねー", new):
+    if japanese and re.findall("ない|ません|ぬ|ねえ|ねー", old) != re.findall(
+        "ない|ません|ぬ|ねえ|ねー", new
+    ):
         return text
     if text.count(old) > 1 and text.replace(old, "").strip(" ，、。,.!?！？」"):
         return text
@@ -143,6 +145,7 @@ def _json_map(raw):
         if len(mapping) != len(pairs):
             raise ValueError("重复的字幕编号")
         return mapping
+
     try:
         return json.loads(raw, object_pairs_hook=unique)
     except (ValueError, TypeError):
@@ -194,20 +197,37 @@ def _read_choice(response, keys, on_row):
         piece = choice.get("delta", {}).get("content") or ""
         raw += piece
         reason = choice.get("finish_reason") or reason
-        if on_row and (',' in piece or '"' in piece):
+        if on_row and ("," in piece or '"' in piece):
             # 逗号和下一行的开引号有时在同一个 token 里。
             candidate = raw.rstrip()
             if not candidate.endswith('"') or candidate.endswith(',"'):
                 candidate = candidate.rpartition(",")[0]
             partial = _json_map(candidate + "}")
-            if (isinstance(partial, dict) and 0 < len(partial) < len(keys)
-                    and partial.keys() <= keys and all(isinstance(v, str) and v.strip() for v in partial.values())):
+            if (
+                isinstance(partial, dict)
+                and 0 < len(partial) < len(keys)
+                and partial.keys() <= keys
+                and all(isinstance(v, str) and v.strip() for v in partial.values())
+            ):
                 on_row(len(partial))
     return raw, reason
 
 
-def request_block(model, lines, start, stop, window, glossary, instruction,
-                  draft=None, target=None, japanese=False, span=None, correct=False, on_row=None):
+def request_block(
+    model,
+    lines,
+    start,
+    stop,
+    window,
+    glossary,
+    instruction,
+    draft=None,
+    target=None,
+    japanese=False,
+    span=None,
+    correct=False,
+    on_row=None,
+):
     """强制编号一一对应。返回 None 时调用方缩小分组或沿用该行初稿。"""
     original = {str(i - start + 1): lines[i]["text"] for i in range(start, stop)}
     payload = {"原文": original}
@@ -231,11 +251,17 @@ def request_block(model, lines, start, stop, window, glossary, instruction,
         return None
     body, left, right = fitted
 
-    schema = {"type": "object", "properties": {k: {"type": "string"} for k in original},
-              "required": list(original), "additionalProperties": False}
+    schema = {
+        "type": "object",
+        "properties": {k: {"type": "string"} for k in original},
+        "required": list(original),
+        "additionalProperties": False,
+    }
     response = model.create_chat_completion(
         messages=[{"role": "system", "content": instruction}, {"role": "user", "content": body}],
-        max_tokens=max_tokens, temperature=0.0, stream=on_row is not None,
+        max_tokens=max_tokens,
+        temperature=0.0,
+        stream=on_row is not None,
         response_format={"type": "json_object", "schema": schema},
     )
     raw, reason = _read_choice(response, original.keys(), on_row)
@@ -248,14 +274,26 @@ def request_block(model, lines, start, stop, window, glossary, instruction,
     if correct:
         # 校对证据只使用实际发给模型的原文，不采纳被容量限制裁掉的词。
         for i, reply in enumerate(replies, start):
-            evidence = "\n".join([source_terms(glossary)] +
-                                 [lines[j]["text"] for j in range(left, right) if i != j])
+            evidence = "\n".join(
+                [source_terms(glossary)] + [lines[j]["text"] for j in range(left, right) if i != j]
+            )
             replies[i - start] = apply_correction(lines[i]["text"], reply, evidence, japanese)
     return replies
 
 
-def process_blocks(model, lines, window, glossary, instruction, *, correct=False, draft=None,
-                   target=None, on_progress=None, span=None):
+def process_blocks(
+    model,
+    lines,
+    window,
+    glossary,
+    instruction,
+    *,
+    correct=False,
+    draft=None,
+    target=None,
+    on_progress=None,
+    span=None,
+):
     japanese = correct and any(_KANA.search(seg["text"]) for seg in lines)
     output = []
     reported = -1
@@ -273,9 +311,21 @@ def process_blocks(model, lines, window, glossary, instruction, *, correct=False
             output.extend(s["text"] for s in lines[start:stop])
             notify(stop)
             return
-        replies = request_block(model, lines, start, stop, window, glossary, instruction,
-                                draft=draft, target=target, japanese=japanese, span=span, correct=correct,
-                                on_row=(lambda n: notify(start + n)) if on_progress else None)
+        replies = request_block(
+            model,
+            lines,
+            start,
+            stop,
+            window,
+            glossary,
+            instruction,
+            draft=draft,
+            target=target,
+            japanese=japanese,
+            span=span,
+            correct=correct,
+            on_row=(lambda n: notify(start + n)) if on_progress else None,
+        )
         if replies is None and stop - start > 1:
             mid = (start + stop) // 2
             process(start, mid)

@@ -1,14 +1,19 @@
+"""Whisper 听写、时间戳和人声空档复听。"""
+
+import logging
 import re
 from contextlib import contextmanager
 from importlib import import_module
 from threading import get_ident
 from types import SimpleNamespace
 
-import whisper
-import torch
 import numpy as np
+import torch
+import whisper
 
 from .translation_blocks import source_terms
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -54,7 +59,7 @@ def vocal_gaps(audio, segments, rate=16000):
     n = len(audio) // frame
     if not n:
         return
-    rms = np.sqrt((audio[:n * frame].reshape(n, frame) ** 2).mean(axis=1))
+    rms = np.sqrt((audio[: n * frame].reshape(n, frame) ** 2).mean(axis=1))
     voiced = rms > max(0.008, float(np.percentile(rms, 90)) * 0.09)
     end = 0
     for s in [*segments, {"start": len(audio) / rate, "end": len(audio) / rate, "text": "end"}]:
@@ -62,7 +67,7 @@ def vocal_gaps(audio, segments, rate=16000):
             continue
         start = round(s["start"] * rate)
         if start - end >= 5 * rate:
-            active = np.flatnonzero(voiced[end // frame:start // frame]) + end // frame
+            active = np.flatnonzero(voiced[end // frame : start // frame]) + end // frame
             for group in np.split(active, np.flatnonzero(np.diff(active) > 22) + 1):
                 if len(group) >= 10:
                     left = max(end, (int(group[0]) - 2) * frame)
@@ -70,7 +75,7 @@ def vocal_gaps(audio, segments, rate=16000):
                     # 复听长区间时选弱音处切窗，避免错听的一段影响整个空档。
                     while right - left > 24 * rate:
                         search = left // frame + 150
-                        cut = (search + int(np.argmin(rms[search:search + 70]))) * frame
+                        cut = (search + int(np.argmin(rms[search : search + 70]))) * frame
                         yield left, cut
                         left = cut
                     if right > left:
@@ -82,14 +87,19 @@ def recover_vocals(model, audio, result, options, progress=None):
     """补识别只写入未覆盖区间，局部词时间还原成整首歌的绝对时间。"""
     rate = whisper.audio.SAMPLE_RATE
     # 整段的识别分数很低且每个词置信度都接近零时，把它视为空档重听。
-    segments = [seg for seg in result["segments"] if not (
-        seg.get("avg_logprob", 0) < -1.5 and seg.get("words")
-        and max(word.get("probability", 1) for word in seg["words"]) < 0.08
-    )]
+    segments = [
+        seg
+        for seg in result["segments"]
+        if not (
+            seg.get("avg_logprob", 0) < -1.5
+            and seg.get("words")
+            and max(word.get("probability", 1) for word in seg["words"]) < 0.08
+        )
+    ]
     extra = []
     gaps = list(vocal_gaps(audio, segments, rate))
     for i, (a, b) in enumerate(gaps):
-        print(f"[Whisper] 复听人声空档 {a/rate:.2f}–{b/rate:.2f} 秒")
+        logger.info("复听人声空档 %.2f–%.2f 秒", a / rate, b / rate)
         retry = options.copy()
         if b - a < 3 * rate:
             retry.pop("initial_prompt", None)
@@ -98,13 +108,22 @@ def recover_vocals(model, audio, result, options, progress=None):
         if progress:
             progress((i + 1) / len(gaps))
         for line in patch["segments"]:
-            if not line["text"].strip() or line.get("avg_logprob", 0) < -1.0 or line.get("compression_ratio", 0) > 2.4:
+            if (
+                not line["text"].strip()
+                or line.get("avg_logprob", 0) < -1.0
+                or line.get("compression_ratio", 0) > 2.4
+            ):
                 continue
+
             def offset(item):
-                return {**item, "start": round(item["start"] + a/rate, 3),
-                        "end": round(min(b/rate, item["end"] + a/rate), 3)}
+                return {
+                    **item,
+                    "start": round(item["start"] + a / rate, 3),
+                    "end": round(min(b / rate, item["end"] + a / rate), 3),
+                }
+
             fixed = offset(line)
-            fixed["words"] = [offset(w) for w in line.get("words", []) if w["start"] < (b-a)/rate]
+            fixed["words"] = [offset(w) for w in line.get("words", []) if w["start"] < (b - a) / rate]
             if fixed["end"] > fixed["start"]:
                 extra.append(fixed)
     return sorted(segments + extra, key=lambda line: line["start"])
@@ -116,14 +135,10 @@ class SpeechRecognizer:
     def __init__(self, model_size="small", models_dir="models/whisper"):
         self.model_size = model_size
         self.models_dir = models_dir
-        # 自动检测使用 GPU 还是 CPU
         required_gb = {"tiny": 1, "base": 1, "small": 2, "medium": 4}.get(model_size, 6)
         use_gpu = torch.cuda.is_available() and torch.cuda.mem_get_info()[0] >= required_gb * 1024**3
         self.device = "cuda" if use_gpu else "cpu"
-        print(f"[{__name__}] 推理设备: {self.device}")
-        print(f"[{__name__}] 正在加载 Whisper 模型 ({self.model_size})...")
-
-        # 加载模型并指定模型权重的存放路径
+        logger.info("加载 Whisper %s · %s", self.model_size, self.device)
         self.model = whisper.load_model(self.model_size, device=self.device, download_root=self.models_dir)
 
     def transcribe(self, audio_path, task="transcribe", initial_prompt="", vocals=False, progress=None):
@@ -132,20 +147,15 @@ class SpeechRecognizer:
         task: 'transcribe' (保持原语言) 或 'translate' (直接翻译为英语)
         initial_prompt: 注入专有名词/易错词，引导 Whisper 纠正同音词错误
         """
-        print(f"[{__name__}] 开始进行语音识别，已开启词级时间戳以保证极高精度对齐...")
-
-        # FP16 仅在 GPU 环境下支持
         use_fp16 = self.device == "cuda"
 
-        # 动态组装给 whisper.transcribe 的参数字典
         transcribe_kwargs = {
             "fp16": use_fp16,
             "task": task,
             "word_timestamps": True,
-            "condition_on_previous_text": False
+            "condition_on_previous_text": False,
         }
 
-        # 🌟 核心功能：注入专业词汇表 (Glossary Prompting)
         if initial_prompt and initial_prompt.strip():
             # 词表允许写“原词=解释”。听写只接收左边的原词，译注只送到翻译阶段。
             prompt = source_terms(initial_prompt)
@@ -153,7 +163,6 @@ class SpeechRecognizer:
             if vocals:
                 transcribe_kwargs["carry_initial_prompt"] = True
 
-        # 调用底层模型进行转录
         threads = torch.get_num_threads()
         try:
             if self.device == "cpu":
@@ -167,15 +176,18 @@ class SpeechRecognizer:
                 if progress:
                     progress(share)
                 result["segments"] = recover_vocals(
-                    self.model, audio, result, transcribe_kwargs,
-                    progress=(lambda x: progress(share + (1 - share) * x)) if progress else None)
+                    self.model,
+                    audio,
+                    result,
+                    transcribe_kwargs,
+                    progress=(lambda x: progress(share + (1 - share) * x)) if progress else None,
+                )
             if progress:
                 progress(1.0)
         finally:
             if self.device == "cpu":
                 torch.set_num_threads(threads)
 
-        # 提取包含精确时间戳的片段列表
-        segments = result['segments']
-        print(f"[{__name__}] 识别完成，共提取到 {len(segments)} 个字幕片段。")
+        segments = result["segments"]
+        logger.info("识别完成，共 %d 个片段", len(segments))
         return segments

@@ -1,10 +1,9 @@
 """分轨所需的公开权重。只下载本次任务需要的模型，校验通过后才加载。"""
 
 import hashlib
-from pathlib import Path
 import tempfile
 import time
-
+from pathlib import Path
 
 BASE = "955717e8-8726e21a.th"
 SIX = "5c90dfd2-34c22ccb.th"
@@ -12,8 +11,10 @@ DRUMS = "49469ca8.th"
 KARAOKE = "kara2.onnx"
 # 顺序及各子模型对应的声部来自 Demucs 的 htdemucs_ft.yaml。
 FINE_TUNED = {
-    "drums": "f7e0c4bc-ba3fe64a.th", "bass": "d12395a8-e57c48e6.th",
-    "other": "92cfc3b6-ef3bcb9c.th", "vocals": "04573f0d-f3cf25b2.th",
+    "drums": "f7e0c4bc-ba3fe64a.th",
+    "bass": "d12395a8-e57c48e6.th",
+    "other": "92cfc3b6-ef3bcb9c.th",
+    "vocals": "04573f0d-f3cf25b2.th",
 }
 HASHES = {
     BASE: "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4",
@@ -28,7 +29,7 @@ HASHES = {
 URLS = {
     DRUMS: "https://huggingface.co/vincewin/drumsep/resolve/main/49469ca8.th",
     KARAOKE: "https://huggingface.co/musetric/uvr-mdxnet-kara2-onnx/resolve/"
-             "9e1bce0c9908b395ad59137c2c420501aaed11ed/kara2.onnx",
+    "9e1bce0c9908b395ad59137c2c420501aaed11ed/kara2.onnx",
 }
 
 
@@ -46,6 +47,7 @@ def ensure_weight(models_dir, name, progress=None):
         return path
 
     import requests
+
     url = URLS.get(name, "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/" + name)
     for attempt in range(3):
         try:

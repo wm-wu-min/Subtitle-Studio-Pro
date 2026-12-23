@@ -11,8 +11,7 @@ from core.translator import SubtitleTranslator
 class ProgressTests(unittest.TestCase):
     def test_one_fifth_advances_one_fifth_of_translation(self):
         updates = []
-        p = SubtitleProgress(["中文", "英文"], True, True, True,
-                             lambda f, name: updates.append((f, name)))
+        p = SubtitleProgress(["中文", "英文"], True, True, True, lambda f, name: updates.append((f, name)))
         p.update("中文翻译", 0, 5)
         p.update("中文翻译", 1, 5)
         p.update("中文翻译", 0, 5)
@@ -39,18 +38,25 @@ class ProgressTests(unittest.TestCase):
         model = Mock()
         model.n_ctx.return_value = 2048
         model.tokenize.return_value = []
-        rows = [dict(text="phrase", start=i, end=i+1) for i in range(5)]
+        rows = [dict(text="phrase", start=i, end=i + 1) for i in range(5)]
 
         def stream():
             for i in range(5):
                 self.assertEqual(observed[-1], (i, 5))
-                delta = ('{' if not i else ',') + f'"{i+1}":"听到，声音{i}"'
+                delta = ("{" if not i else ",") + f'"{i + 1}":"听到，声音{i}"'
                 yield {"choices": [{"delta": {"content": delta}}]}
             yield {"choices": [{"delta": {"content": "}"}, "finish_reason": "stop"}]}
 
         model.create_chat_completion.return_value = stream()
-        phrases = process_blocks(model, rows, 0, "", "translate", span=5,
-                                 on_progress=lambda n, total: observed.append((n, total)))
+        phrases = process_blocks(
+            model,
+            rows,
+            0,
+            "",
+            "translate",
+            span=5,
+            on_progress=lambda n, total: observed.append((n, total)),
+        )
         self.assertTrue(model.create_chat_completion.call_args.kwargs["stream"])
         self.assertEqual(len(phrases), 5)
         self.assertEqual(observed, [(i, 5) for i in range(6)])
@@ -70,9 +76,10 @@ class ProgressTests(unittest.TestCase):
 
     def test_basic_translation_reports_completed_batches(self):
         model = Mock(side_effect=lambda batch, **kw: [{"translation_text": s} for s in batch])
-        rows = [dict(text="hello", start=i, end=i+1) for i in range(5)]
+        rows = [dict(text="hello", start=i, end=i + 1) for i in range(5)]
         updates = []
         with patch("core.translator._BASIC_MODEL", model):
-            SubtitleTranslator().translate_prepared(rows, "中文", "基础机翻",
-                on_progress=lambda *a: updates.append(a))
+            SubtitleTranslator().translate_prepared(
+                rows, "中文", "基础机翻", on_progress=lambda *a: updates.append(a)
+            )
         self.assertEqual(updates, [("翻译", i, 5) for i in range(1, 6)])

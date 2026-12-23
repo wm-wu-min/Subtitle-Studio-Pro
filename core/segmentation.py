@@ -5,7 +5,6 @@ import re
 from dataclasses import dataclass
 from unicodedata import east_asian_width
 
-
 MAX_WIDTH = 40  # 半角字符数，约 20 个汉字或假名
 MAX_SECONDS = 6.0
 PAUSE_SECONDS = 0.7
@@ -27,6 +26,7 @@ def _width(text):
 
 def _interpolate(text, start, end, max_width):
     """仅在词时间不可用或单个词块过长时，按字符位置插值。"""
+
     def time_at(pos):
         return start + (end - start) * pos / len(text)
 
@@ -38,7 +38,7 @@ def _interpolate(text, start, end, max_width):
             start_at = match.start()
             for i in range(start_at, match.end()):
                 if not text[i].isspace():
-                    yield _Word(text[start_at:i + 1], time_at(start_at), time_at(i + 1))
+                    yield _Word(text[start_at : i + 1], time_at(start_at), time_at(i + 1))
                     start_at = i + 1
 
 
@@ -122,7 +122,9 @@ def _split_phrase(words, max_width, max_seconds):
         text = "".join(w.text for w in words).strip()
         start, end = words[0].start, words[-1].end
         if end > start:
-            yield from _split_phrase(list(_interpolate(text, start, end, max_width)), max_width, max_seconds)
+            yield from _split_phrase(
+                list(_interpolate(text, start, end, max_width)), max_width, max_seconds
+            )
         return
 
     i = 0
@@ -161,8 +163,12 @@ def split_segments(segments, max_width=MAX_WIDTH, max_seconds=MAX_SECONDS, keep_
                 # 日语和中文歌词的句间空格即使只伴随短暂停顿，也常表示下一句。
                 spaced = word.text.startswith(" ") and east_asian_width(word.text.lstrip()[0]) in "WF"
                 # 短称呼、助词等不要因微小停顿独立成行。
-                if gap >= PAUSE_SECONDS or (spaced and gap >= 0.18 and min(remaining_width, phrase_width) >= 12
-                                            and word.start - phrase[0].start >= 1):
+                if gap >= PAUSE_SECONDS or (
+                    spaced
+                    and gap >= 0.18
+                    and min(remaining_width, phrase_width) >= 12
+                    and word.start - phrase[0].start >= 1
+                ):
                     result.extend(_split_phrase(phrase, max_width, max_seconds))
                     phrase = []
                     phrase_width = 0
